@@ -11,7 +11,9 @@
     "app": "vite build && electron .",
     "package": "vite build && node scripts/package.mjs",
     "test": "node --experimental-strip-types --test src/lib/schedule/engine.test.ts src/lib/library/filename.test.ts src/lib/library/match.test.ts src/lib/library/reducer.test.ts src/lib/player/seam.test.ts",
-    "release": "vite build && node scripts/package.mjs --staging && node scripts/zip-release.mjs"
+    "release": "vite build && node scripts/package.mjs --staging && node scripts/zip-release.mjs",
+    "notes:pull": "node scripts/notes.mjs pull",
+    "notes:push": "node scripts/notes.mjs push"
   },
   "devDependencies": {
     "@electron/packager": "^20.3.0",
