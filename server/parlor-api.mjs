@@ -38,7 +38,18 @@ const CACHE_VERSION = 3;
  * so Homebrew's folders are tried by name. On Windows the bare name has always worked.
  */
 function findTool(name) {
-  if (process.platform === "win32") return name;
+  if (process.platform === "win32") {
+    // Chocolatey puts a tiny shim in \bin\ffmpeg.exe that spawns the real ffmpeg.exe as a child.
+    // Killing the shim with child.kill() leaves the real ffmpeg.exe orphaned eating CPU, GPU and RAM.
+    const realCandidates = [
+      path.join("C:\\ProgramData\\chocolatey\\lib\\ffmpeg-full\\tools\\ffmpeg\\bin", `${name}.exe`),
+      path.join("C:\\ProgramData\\chocolatey\\lib\\ffmpeg\\tools\\ffmpeg\\bin", `${name}.exe`),
+    ];
+    for (const file of realCandidates) {
+      if (fs.existsSync(file)) return file;
+    }
+    return name;
+  }
   const dirs = [...(process.env.PATH ?? "").split(path.delimiter), "/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"];
   for (const dir of dirs) {
     const file = dir && path.join(dir, name);
@@ -95,7 +106,7 @@ export function createParlorHandler(options = {}) {
         const tmp = `${file}.${process.pid}.tmp.jpg`;
         execFile(
           FFMPEG,
-          ["-v", "error", "-y", "-ss", at.toFixed(1), "-i", entry.file, "-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "5", tmp],
+          ["-v", "error", "-threads", "2", "-y", "-ss", at.toFixed(1), "-i", entry.file, "-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "5", tmp],
           { timeout: 20_000, windowsHide: true },
           (error) => {
             thumbRunning--;
@@ -111,7 +122,7 @@ export function createParlorHandler(options = {}) {
           },
         );
       };
-      if (thumbRunning < 3) run();
+      if (thumbRunning < 1) run();
       else thumbQueue.push(run);
     });
   async function sendThumb(res, id, entry) {
@@ -188,8 +199,10 @@ export function createParlorHandler(options = {}) {
       const full = path.join(dir, entry.name);
       const ext = path.extname(entry.name).toLowerCase();
       if (entry.isDirectory()) await walk(full, videos, subsByDir);
-      else if (VIDEO_EXT.has(ext)) videos.push(full);
-      else if (SUB_EXT.has(ext)) subsByDir.set(dir, [...(subsByDir.get(dir) ?? []), full]);
+      else if (VIDEO_EXT.has(ext)) {
+        videos.push(full);
+        status.done += 1;
+      } else if (SUB_EXT.has(ext)) subsByDir.set(dir, [...(subsByDir.get(dir) ?? []), full]);
     }
   }
 
@@ -274,20 +287,26 @@ export function createParlorHandler(options = {}) {
 
     const stale = [];
     const seen = new Set();
+    status.phase = "checking";
+    status.done = 0;
+    status.total = found.length;
     await pool(found, 16, async (item) => {
       let stat;
       try {
         stat = await fsp.stat(item.file);
       } catch {
+        status.done += 1;
         return;
       }
       seen.add(item.file);
       const hit = cache[item.file];
       if (hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs) hit.root = item.root;
       else stale.push({ ...item, size: stat.size, mtimeMs: stat.mtimeMs });
+      status.done += 1;
     });
 
     status.phase = "probing";
+    status.done = 0;
     status.total = stale.length;
     let unsaved = 0;
     await pool(stale, 6, async (item) => {
@@ -336,7 +355,7 @@ export function createParlorHandler(options = {}) {
       const first = entry.audio[0]?.codec;
       const direct = DIRECT_EXT.has(ext) && DIRECT_VIDEO.has(entry.vcodec) && (!first || DIRECT_AUDIO.has(first));
       const sidecars = missing ? [] : sidecarsFor(file, videosInDir, subsByDir);
-      built.set(id, { file, ext, vcodec: entry.vcodec, width: entry.width ?? 0, height: entry.height ?? 0, sidecars: sidecars.map((sub) => sub.file) });
+      built.set(id, { file, ext, vcodec: entry.vcodec, width: entry.width ?? 0, height: entry.height ?? 0, audio: entry.audio ?? [], sidecars: sidecars.map((sub) => sub.file) });
       films.push({
         id,
         path: file,
@@ -391,7 +410,7 @@ export function createParlorHandler(options = {}) {
     const nvenc = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-bf", "0", "-pix_fmt", "yuv420p"];
     const vtH264 = ["-c:v", "h264_videotoolbox", "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M", "-realtime", "1", "-bf", "0", "-pix_fmt", "yuv420p"];
     const vtHevc = ["-c:v", "hevc_videotoolbox", "-b:v", "5M", "-maxrate", "8M", "-bufsize", "10M", "-realtime", "1", "-bf", "0", "-tag:v", "hvc1", "-pix_fmt", "yuv420p"];
-    const x264 = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-bf", "0", "-pix_fmt", "yuv420p"];
+    const x264 = ["-c:v", "libx264", "-threads", "4", "-preset", "veryfast", "-crf", "22", "-bf", "0", "-pix_fmt", "yuv420p"];
     const tries = process.platform === "darwin" ? (kind === "hls" ? [vtHevc, vtH264] : [vtH264]) : [nvenc];
     const test = { at: Date.now(), fallback: false, args: null };
     test.args = (async () => {
@@ -408,6 +427,7 @@ export function createParlorHandler(options = {}) {
    * frame. ffmpeg falls back to the processor by itself for a format the card cannot decode.
    */
   let cudaTest = null;
+  let cudaScaleTest = null;
   async function decoder(encode) {
     if (!encode.includes("h264_nvenc")) return [];
     if (!cudaTest || (cudaTest.failed && Date.now() - cudaTest.at > RETEST_MS)) {
@@ -421,6 +441,20 @@ export function createParlorHandler(options = {}) {
       cudaTest = test;
     }
     return (await cudaTest.ok) ? ["-hwaccel", "cuda"] : [];
+  }
+  async function canScaleCuda(dec) {
+    if (!dec.includes("cuda")) return false;
+    if (!cudaScaleTest || (cudaScaleTest.failed && Date.now() - cudaScaleTest.at > RETEST_MS)) {
+      const test = { at: Date.now(), failed: false, ok: null };
+      test.ok = new Promise((resolve) =>
+        execFile(FFMPEG, ["-v", "error", "-hwaccel", "cuda", "-f", "lavfi", "-i", "color=s=256x256:d=0.1", "-vf", "hwupload_cuda,scale_cuda=256:256:format=nv12", "-c:v", "h264_nvenc", "-f", "null", "-"], { timeout: 10_000, windowsHide: true }, (error) => {
+          test.failed = Boolean(error);
+          resolve(!error);
+        }),
+      );
+      cudaScaleTest = test;
+    }
+    return cudaScaleTest.ok;
   }
 
   /**
@@ -471,7 +505,7 @@ export function createParlorHandler(options = {}) {
    * Encodes running on the NVIDIA card, oldest first. A GeForce card takes only a handful at once,
    * and fast flipping can leave old ones finishing; past six, the oldest is stopped to make room.
    */
-  const MAX_NVENC = 6;
+  const MAX_NVENC = 3;
   const nvencRunning = [];
   function nvencRoom() {
     while (nvencRunning.length >= MAX_NVENC) nvencRunning.shift().stop();
@@ -541,6 +575,22 @@ export function createParlorHandler(options = {}) {
   }
 
   /**
+   * Audio encoding flags. For surround tracks (5.1 / 7.1), use an explicit stereo matrix that keeps
+   * LFE, boosts center dialogue and blends surrounds, plus a transparent peak limiter so it never clips.
+   */
+  function audioArgs(entry, audioIndex) {
+    const ch = entry.audio?.[audioIndex]?.ch ?? 0;
+    const base = ["-c:a", "aac", "-ac", "2", "-b:a", "192k"];
+    if (ch >= 8) {
+      return ["-af", "pan=stereo|FL=0.85*c0+0.75*c2+1.0*c3+0.5*c4+0.5*c6|FR=0.85*c1+0.75*c2+1.0*c3+0.5*c5+0.5*c7,alimiter=limit=0.95:level=false", ...base];
+    }
+    if (ch >= 6) {
+      return ["-af", "pan=stereo|FL=0.85*c0+0.75*c2+1.0*c3+0.6*c4|FR=0.85*c1+0.75*c2+1.0*c3+0.6*c5,alimiter=limit=0.95:level=false", ...base];
+    }
+    return base;
+  }
+
+  /**
    * One session for the one screen that is watching. Never a standing encode.
    * v=copy keeps the picture untouched and only converts the sound. v=enc
    * re-encodes, which is the only way to burn in picture-based subtitles.
@@ -554,20 +604,26 @@ export function createParlorHandler(options = {}) {
     // exact second asked for. -noaccurate_seek does that. ffmpeg also seeks 3/23s early on files
     // with B-frames, so aim that far past the keyframe or it lands on the one before.
     const encode = copy ? null : await encoder();
+    const dec = copy ? [] : await decoder(encode);
+    const hdr = copy || burn != null ? false : await isHdr(entry);
+    const gpuScale = !copy && burn == null && !hdr && (await canScaleCuda(dec));
     const args = copy
       ? ["-v", "error", "-noaccurate_seek", "-ss", (t + 0.14).toFixed(3), "-i", entry.file]
-      : ["-v", "error", ...(await decoder(encode)), "-ss", t.toFixed(3), "-i", entry.file];
+      : ["-v", "error", "-threads", gpuScale ? "2" : "4", "-filter_threads", "2", "-filter_complex_threads", "2", ...dec, ...(gpuScale ? ["-hwaccel_output_format", "cuda"] : []), "-ss", t.toFixed(3), "-readrate", "1.5", "-i", entry.file];
     if (burn != null) args.push("-filter_complex", burnFilter(entry, burn), "-map", "[v]");
     else args.push("-map", "0:v:0");
     args.push("-map", `0:a:${audio}?`, "-sn");
     if (copy) args.push("-c:v", "copy", ...(entry.vcodec === "hevc" ? ["-tag:v", "hvc1"] : []));
-    else {
-      if (burn == null) args.push("-vf", (await isHdr(entry)) ? TONEMAP : "scale=-2:'min(1080,ih)'");
+    else if (gpuScale) {
+      args.push("-vf", entry.height && entry.height > 1080 ? "scale_cuda=-2:1080:format=nv12" : "scale_cuda=iw:ih:format=nv12");
+      args.push(...encode.filter((a, i, arr) => a !== "-pix_fmt" && arr[i - 1] !== "-pix_fmt"));
+    } else {
+      if (burn == null) args.push("-vf", hdr ? TONEMAP : "scale=-2:'min(1080,ih)'");
       args.push(...encode);
     }
     // Half-second pieces: the player can start on the first one instead of waiting for a whole
     // keyframe interval, which is many seconds on some Blu-ray rips.
-    args.push("-c:a", "aac", "-ac", "2", "-b:a", "192k", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "500000", "pipe:1");
+    args.push(...audioArgs(entry, audio), "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "500000", "pipe:1");
     res.statusCode = 200;
     res.setHeader("Content-Type", "video/mp4");
     if (usesNvenc(encode)) nvencRoom();
@@ -595,7 +651,7 @@ export function createParlorHandler(options = {}) {
     subsRunning = job.name;
     const file = path.join(subsDir, job.name);
     const tmp = `${file}.tmp`;
-    const child = spawn(FFMPEG, ["-v", "error", "-y", "-i", job.source, ...job.map, "-f", "webvtt", tmp], { stdio: "ignore", windowsHide: true });
+    const child = spawn(FFMPEG, ["-v", "error", "-threads", "2", "-y", "-i", job.source, ...job.map, "-f", "webvtt", tmp], { stdio: "ignore", windowsHide: true });
     children.add(child);
     let settled = false;
     const finish = (ok) => {
@@ -650,8 +706,11 @@ export function createParlorHandler(options = {}) {
     return `${two(Math.floor(ms / 3_600_000))}:${two(Math.floor(ms / 60_000) % 60)}:${two(Math.floor(ms / 1000) % 60)}.${String(ms % 1000).padStart(3, "0")}`;
   };
 
-  /** The lines still to come after t, timed from t, as a stream started at t would have sent them. */
-  function cuesFrom(vtt, t) {
+  /**
+   * The lines still to come after t. With `abs = true`, original film timestamps are kept intact
+   * (no subtracting t and re-adding it on the client), so subtitles never drift off the video.
+   */
+  function cuesFrom(vtt, t, abs = true) {
     const out = ["WEBVTT", ""];
     for (const block of vtt.replace(/\r/g, "").split(/\n{2,}/)) {
       const lines = block.split("\n");
@@ -661,7 +720,11 @@ export function createParlorHandler(options = {}) {
       const start = vttStamp(from);
       const end = vttStamp(rest.trim().split(/\s+/)[0] ?? "");
       if (!(end > t) || !Number.isFinite(start)) continue;
-      out.push(`${vttTime(Math.max(0, start - t))} --> ${vttTime(end - t)}`, ...lines.slice(at + 1), "");
+      out.push(
+        abs ? `${vttTime(start)} --> ${vttTime(end)}` : `${vttTime(Math.max(0, start - t))} --> ${vttTime(end - t)}`,
+        ...lines.slice(at + 1),
+        "",
+      );
     }
     return `${out.join("\n")}\n`;
   }
@@ -670,6 +733,7 @@ export function createParlorHandler(options = {}) {
    * One subtitle track as WebVTT from t. From the copy when there is one. Until then, the next 20
    * minutes are streamed straight from the film (marked partial) while the copy is made, and
    * ?cached=1 asks for the copy only, answering 204 while it is not ready.
+   * All responses use absolute film timestamps (X-Subs-Abs: 1) so seeking cannot shift cues.
    */
   function sendSubs(res, id, entry, query) {
     const key = query.get("s") ?? "";
@@ -700,7 +764,8 @@ export function createParlorHandler(options = {}) {
       }
       res.statusCode = 200;
       res.setHeader("Content-Type", "text/vtt; charset=utf-8");
-      return res.end(cuesFrom(text, t));
+      res.setHeader("X-Subs-Abs", "1");
+      return res.end(cuesFrom(text, t, true));
     }
     if (subsFailed.has(name)) {
       if (cached) {
@@ -709,7 +774,8 @@ export function createParlorHandler(options = {}) {
       }
       res.statusCode = 200;
       res.setHeader("Content-Type", "text/vtt; charset=utf-8");
-      return run(FFMPEG, ["-v", "error", "-ss", String(t), "-i", source, ...map, "-f", "webvtt", "pipe:1"], res);
+      res.setHeader("X-Subs-Abs", "1");
+      return run(FFMPEG, ["-v", "error", "-copyts", "-ss", String(t), "-i", source, ...map, "-f", "webvtt", "pipe:1"], res);
     }
     extractSubs({ name, source, map });
     if (cached) {
@@ -719,7 +785,8 @@ export function createParlorHandler(options = {}) {
     res.statusCode = 200;
     res.setHeader("Content-Type", "text/vtt; charset=utf-8");
     res.setHeader("X-Subs", "partial");
-    run(FFMPEG, ["-v", "error", "-ss", String(t), "-t", "1200", "-i", source, ...map, "-f", "webvtt", "pipe:1"], res);
+    res.setHeader("X-Subs-Abs", "1");
+    run(FFMPEG, ["-v", "error", "-copyts", "-ss", String(t), "-t", "1200", "-i", source, ...map, "-f", "webvtt", "pipe:1"], res);
   }
 
   /** `near`: the closest keyframe either side (on-demand play, where the video is the clock). */
@@ -1254,7 +1321,7 @@ export function createParlorHandler(options = {}) {
     // Read as fast as it is watched, after a 40 s head start, so a whole film is never copied to disk at once.
     // Not faster: the playlist only keeps the last three minutes, and a stream that ran further and further
     // ahead would delete the piece the phone is still playing.
-    args.push("-readrate", "1", "-readrate_initial_burst", "40", "-i", entry.file);
+    args.push("-threads", "4", "-filter_threads", "2", "-filter_complex_threads", "2", "-readrate", "1", "-i", entry.file);
     if (burn != null) args.push("-filter_complex", burnFilter(entry, burn), "-map", "[v]");
     else args.push("-map", "0:v:0");
     args.push("-map", `0:a:${audio}?`, "-sn");
@@ -1264,7 +1331,7 @@ export function createParlorHandler(options = {}) {
       args.push(...encode, "-g", "96");
     }
     args.push(
-      "-c:a", "aac", "-ac", "2", "-b:a", "192k",
+      ...audioArgs(entry, audio),
       // A sliding window of 90 two-second pieces (three minutes); older pieces are deleted, so the folder stays small.
       "-f", "hls", "-hls_time", "2", "-hls_list_size", "90", "-hls_flags", "delete_segments+independent_segments",
       "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",

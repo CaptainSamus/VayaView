@@ -41,6 +41,8 @@ export async function streamCues(url: string, shift: number, signal: AbortSignal
     if (response.status === 204) return "waiting";
     if (!response.ok || !response.body) return "none";
     const result: CueResult = response.headers.get("X-Subs") === "partial" ? "partial" : "whole";
+    // When the server sends original film timestamps (X-Subs-Abs: 1), do not add `shift`.
+    const effectiveShift = response.headers.get("X-Subs-Abs") === "1" ? 0 : shift;
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
     let buffer = "";
     for (;;) {
@@ -48,13 +50,13 @@ export async function streamCues(url: string, shift: number, signal: AbortSignal
       if (value) buffer += value.replace(/\r/g, "");
       let cut = buffer.indexOf("\n\n");
       while (cut >= 0) {
-        const cue = parseBlock(buffer.slice(0, cut), shift);
+        const cue = parseBlock(buffer.slice(0, cut), effectiveShift);
         if (cue) onCue(cue);
         buffer = buffer.slice(cut + 2);
         cut = buffer.indexOf("\n\n");
       }
       if (done) {
-        const cue = parseBlock(buffer, shift);
+        const cue = parseBlock(buffer, effectiveShift);
         if (cue) onCue(cue);
         return result;
       }

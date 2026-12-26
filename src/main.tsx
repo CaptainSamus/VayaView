@@ -6,25 +6,48 @@ import { installTvNav } from "@/lib/tv-nav";
 import { loadDiskLibrary } from "@/lib/library/disk";
 import { loadDurable } from "@/lib/durable";
 import { applyFonts, loadFonts } from "@/lib/fonts";
-import { applyTheme, loadTheme } from "@/lib/theme";
+import { applyTheme, applyUiStyle, loadTheme, loadUiStyle } from "@/lib/theme";
 
-type ScanStatus = { phase: "idle" | "walking" | "probing"; done: number; total: number };
+type ScanStatus = { phase: "idle" | "walking" | "checking" | "probing"; done: number; total: number };
 
-function Boot({ status }: { status: ScanStatus | null }) {
+function Boot({ status, finishing = false }: { status: ScanStatus | null; finishing?: boolean }) {
   const measuring = status?.phase === "probing" && status.total > 0;
+  const checking = status?.phase === "checking" && status.total > 0;
+  const walking = status?.phase === "walking";
+  const determinate = finishing || measuring || checking;
+  const rawPct = finishing ? 100 : determinate ? (status!.done / status!.total) * 100 : 0;
+  const pct = Math.max(0, Math.min(100, rawPct));
+  const label = finishing
+    ? "Opening VayaView…"
+    : measuring
+      ? `Measuring new files, ${status.done.toLocaleString()} of ${status.total.toLocaleString()}. This happens once per file.`
+      : checking
+        ? `Checking your library, ${status.done.toLocaleString()} of ${status.total.toLocaleString()} files…`
+        : walking && status.done > 0
+          ? `Finding your files… ${status.done.toLocaleString()} found`
+          : "Reading your library…";
+
   return (
-    <div className="flex h-dvh flex-col items-center justify-center gap-4 text-cream">
+    <div className="flex h-dvh flex-col items-center justify-center gap-4 px-6 text-center text-cream">
       <p className="text-4xl font-semibold tracking-tight">VayaView</p>
-      <p className="text-sm text-cream/60 tabular-nums">
-        {measuring
-          ? `Measuring new files, ${status.done} of ${status.total}. This happens once per file.`
-          : "Reading your library…"}
-      </p>
-      {measuring ? (
-        <div className="h-1 w-72 overflow-hidden rounded-full bg-cream/15">
-          <div className="h-full bg-accent" style={{ width: `${(status.done / status.total) * 100}%` }} />
-        </div>
-      ) : null}
+      <div
+        role="progressbar"
+        aria-label="Loading library"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={determinate ? Math.round(pct) : undefined}
+        className="h-2.5 w-80 max-w-[85vw] overflow-hidden rounded-full bg-cream/15 ring-1 ring-cream/10"
+      >
+        {determinate ? (
+          <div className="h-full rounded-full bg-accent transition-[width] duration-200 ease-out" style={{ width: `${pct}%` }} />
+        ) : (
+          <div className="parlor-loading h-full rounded-full bg-accent" />
+        )}
+      </div>
+      <div className="flex w-80 max-w-[85vw] items-center justify-between gap-3 text-xs text-cream/65 tabular-nums">
+        <span className="truncate">{label}</span>
+        {determinate ? <span className="shrink-0 font-medium text-cream/85">{Math.round(pct)}%</span> : null}
+      </div>
     </div>
   );
 }
@@ -69,6 +92,7 @@ async function boot() {
   // Saved settings come from files on disk, so read them before anything uses them.
   await loadDurable();
   applyTheme(loadTheme());
+  applyUiStyle(loadUiStyle());
   void applyFonts(loadFonts(), false);
   root.render(<Boot status={null} />);
   const poll = window.setInterval(() => {
@@ -76,10 +100,11 @@ async function boot() {
       .then((response) => response.json() as Promise<ScanStatus>)
       .then((status) => root.render(<Boot status={status} />))
       .catch(() => {});
-  }, 700);
+  }, 250);
   // The library must be in place before the app modules build their lookups.
   await loadDiskLibrary();
   window.clearInterval(poll);
+  root.render(<Boot status={null} finishing />);
   const { AppShell } = await import("./components/parlor/app-shell");
   root.render(<AppShell />);
 }

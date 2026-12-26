@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { cn } from "@/lib/cn";
-import { applyTheme, hexToHsv, hsvToHex, loadTheme, roomShades, THEMES, type Hsv, type ThemeChoice } from "@/lib/theme";
+import { applyTheme, applyUiStyle, hexToHsv, hsvToHex, loadTheme, loadUiStyle, roomShades, THEMES, type Hsv, type ThemeChoice, type UiStyle } from "@/lib/theme";
 import { ColorInput } from "./color-input";
 
 /** Eight ready-made themes, plus any highlight colour and any background on top of the chosen one. */
 export function ThemePicker() {
   const [choice, setChoice] = useState<ThemeChoice>(loadTheme);
+  const [uiStyle, setUiStyle] = useState<UiStyle>(loadUiStyle);
   const theme = THEMES.find((item) => item.id === choice.id) ?? THEMES[0]!;
 
   function pick(next: ThemeChoice) {
@@ -13,9 +14,42 @@ export function ThemePicker() {
     applyTheme(next);
   }
 
+  function pickStyle(next: UiStyle) {
+    setUiStyle(next);
+    applyUiStyle(next);
+  }
+
   const custom = [choice.accent ? "a custom highlight" : "", choice.room ? "a custom background" : ""].filter(Boolean).join(" and ");
   return (
     <div className="px-1 pb-1">
+      <div className="mb-4">
+        <p className="mb-1.5 text-xs text-cream/70">Interface style</p>
+        <div className="inline-flex rounded-full bg-cream/10 p-0.5 ring-1 ring-cream/10" role="group" aria-label="Interface style">
+          {(
+            [
+              ["glass", "Glass", "Translucent panels with textured ambient backdrop"],
+              ["classic", "Classic", "Original solid look"],
+            ] as const
+          ).map(([id, label, hint]) => (
+            <button
+              key={id}
+              type="button"
+              title={hint}
+              aria-pressed={uiStyle === id}
+              onClick={() => pickStyle(id)}
+              className={cn(
+                "rounded-full px-3.5 py-1 text-xs font-semibold transition-all",
+                uiStyle === id ? "bg-accent text-room shadow-sm" : "text-cream/70 hover:text-cream",
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <p className="mt-1 text-xs text-cream/40">
+          {uiStyle === "glass" ? "Glass · translucent surfaces over a subtle textured backdrop" : "Classic · original solid panels and background"}
+        </p>
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         {THEMES.map((item) => (
           <button

@@ -13,7 +13,8 @@ import { ModeSwitch, type AppMode } from "./mode-switch";
 import { Picture } from "./picture";
 import { PictureMenu, usePictureAdjust } from "./picture-adjust";
 import { TrackMenu, useTracks } from "./tracks";
-import { isRemote } from "@/lib/remote";
+import { isRemote, isTv } from "@/lib/remote";
+import { TvVodControls } from "./tv-vod-controls";
 import { useCompleteSync, useShared } from "@/lib/shared";
 import { serverNow } from "@/lib/server-clock";
 import { PlayIntro, TitlePage, type IntroKind } from "./streaming-page";
@@ -984,7 +985,7 @@ function Player({
   const skipClass = "rounded px-2 py-0.5 text-xs font-semibold text-cream hover:bg-cream/15";
   const where = film.genres[0] === "TV" ? [film.collection, film.season != null && film.episode != null ? episodeLabel(film).split(" · ")[0] : null].filter(Boolean).join(" · ") : "";
   return (
-    <div className="fixed inset-0 z-50 bg-black">
+    <div data-tv-player="" className="fixed inset-0 z-50 bg-black">
       <Picture
         className="size-full"
         powered
@@ -1049,6 +1050,21 @@ function Player({
           </div>
         }
       />
+      {isTv ? (
+        <TvVodControls
+          title={film.title}
+          subtitle={where || undefined}
+          pos={shown}
+          duration={duration}
+          paused={paused}
+          tracks={tracks}
+          hasNext={next != null}
+          onNext={() => next && setPlaying({ film: next, fromMs: resumeMs(next.id), session: playing.session + 1 })}
+          onTogglePause={togglePause}
+          onSeek={seek}
+          onClose={close}
+        />
+      ) : null}
     </div>
   );
 }

@@ -73,6 +73,26 @@ const HEX = /^#[0-9a-f]{6}$/i;
 export const CHANNEL_COLORS = ["#ff4d3a", "#f5b83d", "#2fd08a", "#2cc7d1", "#3aa0ff", "#a678ff", "#ff5fa2", "#c9d1d9"];
 
 const KEY = "parlor.theme";
+const STYLE_KEY = "parlor.uiStyle";
+
+export type UiStyle = "glass" | "classic";
+
+export function loadUiStyle(): UiStyle {
+  try {
+    return durable.getItem(STYLE_KEY) === "classic" ? "classic" : "glass";
+  } catch {
+    return "glass";
+  }
+}
+
+export function applyUiStyle(style: UiStyle): void {
+  document.documentElement.dataset.uiStyle = style;
+  try {
+    durable.setItem(STYLE_KEY, style);
+  } catch {
+    // Still applied for this session.
+  }
+}
 
 export function loadTheme(): ThemeChoice {
   try {

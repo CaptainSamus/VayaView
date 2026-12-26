@@ -86,7 +86,15 @@ export function AppShell() {
       </Suspense>
     );
   if (loaded !== want)
-    return <main className="flex h-dvh items-center justify-center text-cream/60">{want === "music" ? "Tuning in the music…" : "Loading your library…"}</main>;
+    return (
+      <main className="flex h-dvh flex-col items-center justify-center gap-4 px-6 text-center text-cream">
+        <p className="text-3xl font-semibold tracking-tight">VayaView</p>
+        <div role="progressbar" aria-label="Loading library" className="h-2.5 w-80 max-w-[85vw] overflow-hidden rounded-full bg-cream/15 ring-1 ring-cream/10">
+          <div className="parlor-loading h-full rounded-full bg-accent" />
+        </div>
+        <p className="text-xs text-cream/65">{want === "music" ? "Tuning in the music…" : "Loading your library…"}</p>
+      </main>
+    );
   if (mode === "music")
     return look === "party" ? (
       <MusicParty key="party" onMode={setMode} onGuide={() => setLook("guide")} />

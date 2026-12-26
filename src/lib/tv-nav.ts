@@ -43,8 +43,18 @@ function reachable(element: HTMLElement, current: Element | null): boolean {
   return sameList || (x >= 0 && y >= 0 && x <= innerWidth && y <= innerHeight);
 }
 
+function focusScope(): HTMLElement | null {
+  if (document.querySelector("[data-tv-player]")) return document.querySelector<HTMLElement>("[data-tv-overlay]") ?? document.createElement("div");
+  const pages = document.querySelectorAll<HTMLElement>("[data-tv-page]");
+  return pages.length ? pages[pages.length - 1]! : null;
+}
+
 function candidates(current: Element | null = null): HTMLElement[] {
-  return [...document.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((element) => visible(element) && reachable(element, current));
+  const scope = focusScope();
+  return [...document.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((element) => {
+    if (scope && !scope.contains(element)) return false;
+    return visible(element) && reachable(element, current);
+  });
 }
 
 /** The nearest button in that direction, favouring ones straight ahead over ones off to the side. */
@@ -91,7 +101,11 @@ function start() {
 
 function choosing(): HTMLElement | null {
   const active = document.activeElement;
-  return active instanceof HTMLElement && active !== document.body && active.matches(FOCUSABLE) ? active : null;
+  if (!(active instanceof HTMLElement) || active === document.body || !active.matches(FOCUSABLE)) return null;
+  // Keep remote focus trapped inside the topmost full-screen page or player overlay.
+  const scope = focusScope();
+  if (scope && !scope.contains(active)) return null;
+  return active;
 }
 
 /**
@@ -153,7 +167,15 @@ export function installTvNav() {
         return;
       }
       const typing = active instanceof HTMLInputElement && !["button", "checkbox", "radio", "range", "color", "submit"].includes(active.type);
-      if (key === "Escape" || key === "ContextMenu") {
+      if (key === "ContextMenu") {
+        // Menu always wakes/returns to the TV controls instead of acting like Back.
+        swallow();
+        const wake = new Event("tv-wake", { cancelable: true });
+        window.dispatchEvent(wake);
+        if (!wake.defaultPrevented) active.blur();
+        return;
+      }
+      if (key === "Escape") {
         // Back: a text box gives up the keyboard first; otherwise let go of the buttons.
         swallow();
         active.blur();
@@ -201,6 +223,7 @@ export function installTvNav() {
       // Closing the TV button bar or guide goes back to watching, not to some other button.
       // So does switching mode (the tabs and the TV bar's mode buttons go away with the old screen).
       if (gone.closest?.("[data-tv-overlay], [role='tab']")) return;
+      if (document.querySelector("[data-tv-player]")) return;
       const rect = gone.getBoundingClientRect();
       window.setTimeout(() => {
         if (choosing() || gone.isConnected) return;

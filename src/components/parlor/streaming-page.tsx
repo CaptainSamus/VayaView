@@ -35,16 +35,35 @@ export function TitlePage({
   onPlay: (film: Film, fromMs?: number) => void;
 }) {
   const pageRef = useRef<HTMLDivElement>(null);
+  const playRef = useRef<HTMLButtonElement>(null);
   // The backdrop fades in once it has loaded, never showing half an image.
   const [shown, setShown] = useState(false);
+  // Immediately focus Play/Resume whenever a title page opens so remote OK starts it in one press.
+  const focusKey = pick.kind === "film" ? pick.film.id : pick.kind === "show" ? pick.show.name : pick.name;
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (playRef.current) playRef.current.focus({ preventScroll: true });
+      else pageRef.current?.querySelector<HTMLElement>("button:not([disabled])")?.focus({ preventScroll: true });
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [focusKey]);
   // Leaving for the film: back to the top, where the backdrop is.
   useEffect(() => {
     if (leaving) pageRef.current?.scrollTo({ top: 0, behavior: "smooth" });
   }, [leaving]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => event.key === "Escape" && onClose();
+    const onBack = (event: Event) => {
+      if (document.querySelector("[data-tv-player]")) return;
+      event.preventDefault();
+      onClose();
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    window.addEventListener("tv-back", onBack);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("tv-back", onBack);
+    };
   }, [onClose]);
 
   const film = pick.kind === "film" ? pick.film : null;
@@ -95,7 +114,7 @@ export function TitlePage({
   const big = "flex items-center gap-2 rounded-lg bg-cream px-7 py-3 text-base font-bold text-room shadow-lg hover:bg-white";
 
   return (
-    <div ref={pageRef} className={cn("fixed inset-0 z-40 bg-room", !hop && "parlor-page", leaving ? "overflow-hidden" : "overflow-y-auto")}>
+    <div ref={pageRef} data-tv-page="" className={cn("fixed inset-0 z-40 bg-room", !hop && "parlor-page", leaving ? "overflow-hidden" : "overflow-y-auto")}>
       {/* The backdrop, fading into the page. */}
       <div className="absolute inset-x-0 top-0 overflow-hidden transition-[height] duration-700" style={{ height: leaving ? "100vh" : "88vh" }}>
         {backdrop ? (
@@ -154,7 +173,7 @@ export function TitlePage({
             <div className="mt-6 flex flex-wrap items-center gap-3">
               {film ? (
                 <>
-                  <button type="button" className={big} onClick={() => onPlay(film)}>
+                  <button ref={playRef} data-tv-start="" type="button" className={big} onClick={() => onPlay(film)}>
                     ▶ {resume ? "Resume" : "Play"}
                   </button>
                   {resume ? (
@@ -164,7 +183,7 @@ export function TitlePage({
                   ) : null}
                 </>
               ) : nextUp ? (
-                <button type="button" className={big} onClick={() => onPlay(nextUp)}>
+                <button ref={playRef} data-tv-start="" type="button" className={big} onClick={() => onPlay(nextUp)}>
                   ▶ {resumeMs(nextUp.id) ? "Resume" : "Play"} {episodeLabel(nextUp).split(" · ")[0]}
                 </button>
               ) : null}
