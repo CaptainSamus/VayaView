@@ -19,6 +19,7 @@ import { useCompleteSync, useShared } from "@/lib/shared";
 import { serverNow } from "@/lib/server-clock";
 import { PlayIntro, TitlePage, type IntroKind } from "./streaming-page";
 import { GapPage, GapTile, UndoHide, WantPage } from "./streaming-missing";
+import { PosterImg } from "./poster-img";
 import { missingActions, useMissing, type Gap, type Missing } from "@/lib/missing";
 
 /**
@@ -352,7 +353,7 @@ export function StreamingView({ onMode, store = false }: { onMode: (mode: AppMod
         </div>
       </header>
 
-      <div className="relative min-h-0 flex-1 overflow-y-auto" key={watchTick}>
+      <div className="relative min-h-0 flex-1 overflow-y-auto">
         {retro ? <Scanlines /> : null}
         {movies.length === 0 && shows.length === 0 && home.length === 0 ? (
           <p className="p-10 text-cream/60">No films found yet. Pick your library folder in TV Guide → Settings.</p>
@@ -370,7 +371,7 @@ export function StreamingView({ onMode, store = false }: { onMode: (mode: AppMod
         ) : look === "wall" ? (
           <Wall home={home} movies={movies} shows={shows} tileFor={tileFor} showTile={showTile} gaps={missing.show ? missing.all : []} gapTile={gapTile} />
         ) : (
-          <Rows home={home} missing={missing} gapTile={gapTile} movies={movies} shows={shows} retro={retro} tileFor={tileFor} showTile={showTile} showOf={showOf} onPick={setPick} onPlay={play} />
+          <Rows home={home} missing={missing} gapTile={gapTile} movies={movies} shows={shows} retro={retro} tileFor={tileFor} showTile={showTile} showOf={showOf} onPick={setPick} onPlay={play} watchTick={watchTick} />
         )}
       </div>
 
@@ -433,18 +434,23 @@ export function Tile({ title, sub, poster, film, retro, onOpen }: { title: strin
       )}
     >
       <div
+        data-poster-card=""
         className={cn(
           "relative aspect-[2/3] overflow-hidden bg-bezel shadow-lg",
           retro ? "rounded-sm ring-2 ring-cream/25 group-hover:ring-accent" : "rounded-lg ring-1 ring-cream/10 group-hover:ring-2 group-hover:ring-accent",
         )}
       >
-        {url ? (
-          <img src={url} alt="" loading="lazy" data-poster-for={film?.id} className="size-full object-cover" style={retro ? { filter: "sepia(.35) saturate(1.2) contrast(1.05)" } : undefined} />
-        ) : (
-          <div className="flex size-full items-end bg-gradient-to-br from-cream/15 to-bezel p-3">
-            <span className="font-title text-base leading-tight font-semibold text-cream">{title}</span>
-          </div>
-        )}
+        <PosterImg
+          src={url}
+          posterFor={film?.id}
+          className="size-full object-cover"
+          style={retro ? { filter: "sepia(.35) saturate(1.2) contrast(1.05)" } : undefined}
+          fallback={
+            <div className="flex size-full items-end bg-gradient-to-br from-cream/15 to-bezel p-3">
+              <span className="font-title text-base leading-tight font-semibold text-cream">{title}</span>
+            </div>
+          }
+        />
         {retro ? (
           <span className="absolute inset-x-2 bottom-2 truncate rounded-sm bg-cream px-1.5 py-0.5 text-[11px] font-semibold tracking-wide text-room uppercase">{title}</span>
         ) : null}
@@ -612,8 +618,9 @@ function Rows(props: {
   showOf: (film: Film) => Show | undefined;
   onPick: (pick: Pick) => void;
   onPlay: (film: Film) => void;
+  watchTick: number;
 }) {
-  const { home, missing, gapTile, movies, shows, retro, tileFor, showTile, showOf, onPick, onPlay } = props;
+  const { home, missing, gapTile, movies, shows, retro, tileFor, showTile, showOf, onPick, onPlay, watchTick } = props;
   const rows = useMemo(() => {
     const byId = new Map([...movies, ...home, ...shows.flatMap((show) => show.episodes)].map((film) => [film.id, film]));
     const watching = Object.entries(watchAll())
@@ -634,7 +641,7 @@ function Rows(props: {
     const featured = movies.filter((film) => film.backdrop && (film.rating ?? 0) >= 6.5);
     const hero = featured.length ? featured.sort((a, b) => dayHash(a.id) - dayHash(b.id)).slice(0, 6) : [];
     return { watching, recent, recentShows, topRated, franchises, genres, hero };
-  }, [movies, shows, home]);
+  }, [movies, shows, home, watchTick]);
 
   return (
     <div className="pb-10">
@@ -924,6 +931,9 @@ function Player({
   pausedRef.current = paused;
 
   // Complete Sync: another screen skipped or paused: do the same here.
+  const [syncOn] = useCompleteSync();
+  const syncOnRef = useRef(syncOn);
+  syncOnRef.current = syncOn;
   const clockRef = useRef(sharedClock);
   clockRef.current = sharedClock;
   useEffect(() => {
@@ -1001,7 +1011,7 @@ function Player({
         compact={false}
         seekToken={seekToken}
         paused={paused}
-        onDemand={{ targetMs: () => (clockRef.current && !clockRef.current.paused && clockRef.current.id === film.id ? serverNow() - clockRef.current.at : null), onTime, onStream: () => void (holdPos.current && (holdPos.current.streamed = true)), onTogglePause: togglePause, onEnded: finish }}
+        onDemand={{ targetMs: () => (syncOnRef.current && clockRef.current && !clockRef.current.paused && clockRef.current.id === film.id ? serverNow() - clockRef.current.at : null), onTime, onStream: () => void (holdPos.current && (holdPos.current.streamed = true)), onTogglePause: togglePause, onEnded: finish }}
         onToggleView={() => {
           if (document.fullscreenElement) void document.exitFullscreen();
           else void document.documentElement.requestFullscreen();

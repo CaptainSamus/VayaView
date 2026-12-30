@@ -195,8 +195,11 @@ html[data-ui-style="glass"]::after {
   background-size: 160px 160px, 64px 64px, 64px 64px;
 }
 
-/* Translucent frosted glass panels with crisp specular edges. */
-html[data-ui-style="glass"] :is(.bg-bezel, .rounded-screen.bg-bezel) {
+/* Translucent frosted glass panels with crisp specular edges.
+ * Poster cards carry data-poster-card and are excluded: applying backdrop-filter
+ * to hundreds of opaque poster tiles exhausts Chromium/Fire TV GPU layers and
+ * causes posters to drop out randomly. */
+html[data-ui-style="glass"] :is(.bg-bezel, .rounded-screen.bg-bezel):not([data-poster-card]) {
   background-color: color-mix(in srgb, var(--color-bezel) 58%, transparent);
   backdrop-filter: blur(14px) saturate(1.22);
   -webkit-backdrop-filter: blur(14px) saturate(1.22);

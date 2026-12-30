@@ -4,6 +4,7 @@ import { backdropUrl, posterUrl } from "@/lib/library/art";
 import type { Film } from "@/lib/library/types";
 import { missingActions, refreshCatalog, searchTmdb, type Gap, type Missing } from "@/lib/missing";
 import { Row, Tile, type Pick } from "./streaming";
+import { PosterImg } from "./poster-img";
 
 /**
  * Films not in the library: greyed-out tiles, their own page (want list, hide),
@@ -20,14 +21,16 @@ export function GapTile({ gap, wanted, retro, onOpen }: { gap: Gap; wanted: bool
       data-gap={gap.id}
       className="group relative w-36 shrink-0 text-left transition-transform duration-200 hover:z-10 hover:scale-105 focus-visible:scale-105 xl:w-40"
     >
-      <div className={cn("relative aspect-[2/3] overflow-hidden bg-bezel shadow-lg ring-1 ring-cream/10 group-hover:ring-2 group-hover:ring-cream/40", retro ? "rounded-sm" : "rounded-lg")}>
-        {url ? (
-          <img src={url} alt="" loading="lazy" className="size-full object-cover opacity-45 grayscale transition duration-300 group-hover:opacity-70" />
-        ) : (
-          <div className="flex size-full items-end bg-gradient-to-br from-cream/10 to-bezel p-3">
-            <span className="font-title text-base leading-tight font-semibold text-cream/60">{gap.title}</span>
-          </div>
-        )}
+      <div data-poster-card="" className={cn("relative aspect-[2/3] overflow-hidden bg-bezel shadow-lg ring-1 ring-cream/10 group-hover:ring-2 group-hover:ring-cream/40", retro ? "rounded-sm" : "rounded-lg")}>
+        <PosterImg
+          src={url}
+          className="size-full object-cover opacity-45 grayscale transition duration-300 group-hover:opacity-70"
+          fallback={
+            <div className="flex size-full items-end bg-gradient-to-br from-cream/10 to-bezel p-3">
+              <span className="font-title text-base leading-tight font-semibold text-cream/60">{gap.title}</span>
+            </div>
+          }
+        />
         <span className="absolute top-1.5 left-1.5 rounded bg-black/70 px-1.5 text-[10px] font-semibold tracking-wide text-cream/70 uppercase">Missing</span>
         {wanted ? <span className="absolute top-1.5 right-1.5 rounded-full bg-accent px-1.5 text-[10px] font-bold text-room">★ Want</span> : null}
       </div>

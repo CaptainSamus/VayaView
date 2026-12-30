@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { fallbackAudioMode, useAudioMode, type AudioMode } from "@/lib/audio-mode";
 import { serverNow } from "@/lib/server-clock";
 import { useCompleteSync } from "@/lib/shared";
 import { Volume1, Volume2, VolumeX } from "lucide-react";
@@ -113,11 +114,15 @@ export function Picture(props: PictureProps) {
   const baseRef = useRef(0);
   const cuesRef = useRef<Cue[]>([]);
   const [bump, setBump] = useState<{ key: string; level: Level } | null>(null);
+  const [audioMode] = useAudioMode();
+  const [audioFallback, setAudioFallback] = useState<{ key: string; mode: AudioMode } | null>(null);
   const [reload, setReload] = useState(0);
   /** The stream this player was last told to play. An error from any older one is old news. */
   const srcRef = useRef("");
   /** When the picture was last tuned, and to what, to notice fast flipping. */
   const lastTune = useRef({ key: "" as string | null, at: 0 });
+  const lastTuneKey = useRef<string | null>(null);
+  const lastPlayKey = useRef<string | null>(null);
   const retries = useRef(0);
   const [muted, setMuted] = useState(false);
   /** Muted by the viewer (M, the mute button, or Play/Pause on a TV remote), as opposed to by the browser. */
@@ -139,7 +144,9 @@ export function Picture(props: PictureProps) {
   const canCopy = (film?.vcodec === "h264" || film?.vcodec === "hevc") && !(tvMax1080 && (film?.height ?? 0) > 1080);
   // A phone never plays the file directly (an iPhone cannot open MKV); it starts at the copy step.
   const startLevel: Level = burn != null ? 2 : !isRemote && film?.direct !== false && audio === 0 ? 0 : canCopy ? 1 : 2;
-  const playKey = tuneKey ? `${tuneKey}:${audio}:${burn ?? ""}` : null;
+  const audioModeKey = tuneKey ? `${tuneKey}:${audio}:${audioMode}` : null;
+  const effectiveAudioMode: AudioMode = audioFallback && audioFallback.key === audioModeKey ? audioFallback.mode : audioMode;
+  const playKey = tuneKey ? `${tuneKey}:${audio}:${effectiveAudioMode}:${burn ?? ""}` : null;
   const level: Level = bump && bump.key === playKey && bump.level > startLevel ? bump.level : startLevel;
 
   useEffect(() => {
@@ -198,10 +205,25 @@ export function Picture(props: PictureProps) {
       });
     };
     const go = () => {
-      const start = offsetRef.current / 1000;
+      // Switching audio track, output mode (Stereo / 5.1 / Dolby), or burned-in subs mid-film in
+      // Streaming mode stays at the current playback spot instead of jumping back to startAt.
+      const sameFilmTrackSwitch = Boolean(
+        onDemandRef.current &&
+        tuneKey != null &&
+        lastTuneKey.current === tuneKey &&
+        lastPlayKey.current !== playKey &&
+        video.readyState >= 2,
+      );
+      lastTuneKey.current = tuneKey;
+      lastPlayKey.current = playKey;
+      catchingUpRef.current = false;
+      driftTicksRef.current = 0;
+      if (video.playbackRate !== 1) video.playbackRate = 1;
+      const start = sameFilmTrackSwitch ? baseRef.current + video.currentTime : offsetRef.current / 1000;
       const synced = onDemandRef.current?.targetMs?.() != null;
+      const amParam = effectiveAudioMode === "stereo" ? "" : `&am=${encodeURIComponent(effectiveAudioMode)}`;
       if (level === 0) {
-        whenLoaded(() => (video.currentTime = offsetRef.current / 1000));
+        whenLoaded(() => (video.currentTime = start));
         begin(`/media/${mediaId}`, 0);
       } else if (level === 1) {
         // A copied picture can only start on a keyframe. Ask which one, so subtitles and the clock stay honest.
@@ -218,14 +240,14 @@ export function Picture(props: PictureProps) {
           .then((body) => {
             if (cancelled) return;
             if (body?.found) kfGap.current = aim - body.t; // the keyframe's own distance from the aim (not start-up time)
-            if (body?.found) begin(streamUrl(mediaId, `v=copy&a=${audio}&t=${body.t.toFixed(3)}`), body.base);
+            if (body?.found) begin(streamUrl(mediaId, `v=copy&a=${audio}&t=${body.t.toFixed(3)}${amParam}`), body.base);
             else setBump({ key: playKey, level: 2 });
           });
       } else {
         // Encoding starts slower still; aimed ahead by its own learned lead (live, or a film under Complete Sync).
         const at = onDemandRef.current && !synced ? start : start + streamLead("enc");
         kfGap.current = 0;
-        begin(streamUrl(mediaId, `v=enc&a=${audio}&t=${at.toFixed(2)}${burn != null ? `&burn=${burn}` : ""}`), at);
+        begin(streamUrl(mediaId, `v=enc&a=${audio}&t=${at.toFixed(2)}${amParam}${burn != null ? `&burn=${burn}` : ""}`), at);
       }
     };
     // Flipping through stations: a station passed within a moment of the last is opened only once the
@@ -283,9 +305,14 @@ export function Picture(props: PictureProps) {
   const playKeyRef = useRef(playKey);
   playKeyRef.current = playKey;
   const holdingRef = useRef(false);
+  /** True only while actively pulling back into sync; stays false at 1.00x so WSOLA stays completely bypassed. */
+  const catchingUpRef = useRef(false);
+  const driftTicksRef = useRef(0);
   const learnedSrc = useRef("");
   const kfGap = useRef(0);
   const [syncOn] = useCompleteSync();
+  const syncOnRef = useRef(syncOn);
+  syncOnRef.current = syncOn;
   // The "● Complete Sync" label only shows while the controls are up (user, 2026-11-17: not over a
   // full-screen film): the PC's card/toolbar (mouse), the TV's button bar, or a few seconds after any key.
   const [osdOpen, setOsdOpen] = useState(false);
@@ -330,18 +357,22 @@ export function Picture(props: PictureProps) {
       };
       if (pausedRef.current || nativeHls || video.seeking || video.readyState < 2 || video.ended) {
         if (pausedRef.current) holdingRef.current = false;
+        catchingUpRef.current = false;
+        driftTicksRef.current = 0;
         showCatching(null);
         return;
       }
       let target: number | null;
       if (onDemandRef.current) {
-        const ms = onDemandRef.current.targetMs?.() ?? null;
+        const ms = syncOnRef.current ? (onDemandRef.current.targetMs?.() ?? null) : null;
         target = ms == null ? null : ms / 1000 - baseRef.current;
       } else {
         const on = airingRef.current;
         target = on && streamKey.current === playKeyRef.current ? (serverNow() - on.startedAtMs) / 1000 - baseRef.current : null;
       }
       if (target == null) {
+        catchingUpRef.current = false;
+        driftTicksRef.current = 0;
         showCatching(null);
         return release();
       }
@@ -360,13 +391,45 @@ export function Picture(props: PictureProps) {
           holdingRef.current = true;
           video.pause();
         }
+        catchingUpRef.current = false;
+        driftTicksRef.current = 0;
         showCatching("hold");
         return;
       }
       if (holdingRef.current) release();
-      if (Math.abs(behind) > 6) return showCatching(null); // the player / reload handles big gaps
+      if (Math.abs(behind) > 6) {
+        catchingUpRef.current = false;
+        driftTicksRef.current = 0;
+        return showCatching(null); // the player / reload handles big gaps
+      }
+      // Hysteresis + debounce: any playbackRate !== 1 engages Chromium/WebView WSOLA time-stretching,
+      // which degrades bass phase coherence and creates music warbles. Stay strictly locked at 1.00
+      // until real drift exceeds the entry threshold for 3 consecutive ticks (750 ms), then pull
+      // smoothly back to within 40 ms and lock at 1.00 again.
+      const enterAt = syncOnRef.current ? 0.2 : 1.0;
+      const exitAt = 0.04;
+      if (!catchingUpRef.current) {
+        if (Math.abs(behind) > enterAt) {
+          driftTicksRef.current += 1;
+          if (driftTicksRef.current >= 3) catchingUpRef.current = true;
+        } else {
+          driftTicksRef.current = 0;
+        }
+        if (!catchingUpRef.current) {
+          if (video.playbackRate !== 1) video.playbackRate = 1;
+          showCatching(null);
+          return;
+        }
+      }
+      if (Math.abs(behind) <= exitAt) {
+        catchingUpRef.current = false;
+        driftTicksRef.current = 0;
+        release();
+        showCatching(null);
+        return;
+      }
       const step = Math.max(-0.15, Math.min(0.3, behind * 0.5));
-      const rate = Math.abs(behind) < 0.025 ? 1 : behind > 1.5 ? 1.5 : Math.round((1 + Math.sign(step) * Math.max(0.02, Math.abs(step))) * 100) / 100;
+      const rate = behind > 1.5 ? 1.5 : Math.round((1 + Math.sign(step) * Math.max(0.03, Math.abs(step))) * 100) / 100;
       if (Math.abs(video.playbackRate - rate) > 0.005) video.playbackRate = rate;
       showCatching(rate > 1 ? `fast:${rate}` : rate < 1 ? `slow:${rate}` : null);
     }, 250);
@@ -594,6 +657,13 @@ export function Picture(props: PictureProps) {
             retries.current += 1;
             window.setTimeout(() => setReload((value) => value + 1), 800);
             return;
+          }
+          if (level > 0 && audioModeKey) {
+            const nextMode = fallbackAudioMode(effectiveAudioMode);
+            if (nextMode) {
+              setAudioFallback({ key: audioModeKey, mode: nextMode });
+              return;
+            }
           }
           if (level === 0) setBump({ key: playKey, level: canCopy ? 1 : 2 });
           else if (level === 1) setBump({ key: playKey, level: 2 });

@@ -1,6 +1,8 @@
 import { useState } from "react";
+import { AUDIO_MODES, useAudioMode, type AudioMode } from "@/lib/audio-mode";
 import type { AudioTrack, Film, SubTrack } from "@/lib/library/types";
 import { durable } from "@/lib/durable";
+import { isRemote } from "@/lib/remote";
 
 const PREF_KEY = "parlor.tracks";
 
@@ -128,6 +130,8 @@ const selectClass =
 
 /** Sound and subtitle pickers. Lists only what the file actually carries. */
 export function TrackMenu({ tracks, className }: { tracks: Tracks; className?: string }) {
+  const [audioMode, setAudioMode] = useAudioMode();
+  const hasSurround = tracks.audioTracks.some((track) => track.ch >= 6);
   return (
     <div className={className}>
       <label className="flex min-w-0 items-center gap-2 text-xs text-cream/60">
@@ -146,6 +150,23 @@ export function TrackMenu({ tracks, className }: { tracks: Tracks; className?: s
           ))}
         </select>
       </label>
+      {isRemote || hasSurround ? (
+        <label className="flex min-w-0 items-center gap-2 text-xs text-cream/60">
+          <span className="w-16 shrink-0">Output</span>
+          <select
+            className={selectClass}
+            value={audioMode}
+            onChange={(event) => setAudioMode(event.target.value as AudioMode)}
+            title="How 5.1 / 7.1 surround sound is sent to this screen"
+          >
+            {AUDIO_MODES.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : null}
       <label className="flex min-w-0 items-center gap-2 text-xs text-cream/60">
         <span className="w-16 shrink-0">Subtitles</span>
         <select

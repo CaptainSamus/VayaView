@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { audioModeLabel, nextAudioMode, useAudioMode } from "@/lib/audio-mode";
 import { cn } from "@/lib/cn";
 import { useCompleteSync } from "@/lib/shared";
 import { formatDuration, formatStation, formatTime } from "@/lib/format";
@@ -72,6 +73,7 @@ function SkipIcon({ back = false }: { back?: boolean }) {
 export function TvControls({ channel, airing, powered, tracks, synced, onSync, lastLabel, onLast, modes = [], guideOpen, onGuide, onStep, onSeek, paused = false, onPause, behindMs = null, onLive }: Props) {
   const [menu, setMenu] = useState(false);
   const [completeSync, setCompleteSync] = useCompleteSync();
+  const [audioMode, setAudioMode] = useAudioMode();
   const setGuideOpen = onGuide;
   const [banner, setBanner] = useState(true);
   const first = useRef<HTMLButtonElement>(null);
@@ -322,6 +324,9 @@ export function TvControls({ channel, airing, powered, tracks, synced, onSync, l
                 Audio: {audioName}
               </button>
             ) : null}
+            <button type="button" className={cn(pill, audioMode !== "stereo" && "bg-accent/80 text-room")} onClick={() => setAudioMode(nextAudioMode(audioMode))}>
+              Output: {audioModeLabel(audioMode)}
+            </button>
             <button type="button" className={pill} onClick={() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "m" }))}>
               Sound on/off
             </button>

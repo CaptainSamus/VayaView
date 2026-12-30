@@ -297,12 +297,20 @@ function showYear(show: string, films: Film[]): string {
  * the asking, once per title, and only when a token has been saved.
  */
 async function applyMetadata(films: Film[], follow = true): Promise<void> {
-  let meta: Record<string, Meta> = {};
-  try {
-    meta = (await (await fetch("/api/tmdb/metadata")).json()) as Record<string, Meta>;
-  } catch {
-    return;
+  let meta: Record<string, Meta> | null = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await fetch("/api/tmdb/metadata");
+      if (response.ok) {
+        meta = (await response.json()) as Record<string, Meta>;
+        break;
+      }
+    } catch {
+      // transient hiccup; retry briefly before giving up
+    }
+    if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
   }
+  if (!meta) return;
   const byShow = new Map<string, Film[]>();
   for (const film of films) if (film.genres[0] === "TV" && film.collection) byShow.set(film.collection, [...(byShow.get(film.collection) ?? []), film]);
   const items: (typeof libraryInfo)["metaItems"] = [];

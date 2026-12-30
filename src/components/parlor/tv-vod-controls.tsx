@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { AUDIO_MODES, audioModeLabel, useAudioMode } from "@/lib/audio-mode";
 import { cn } from "@/lib/cn";
 import { audioLabel, subLabel, type Tracks } from "./tracks";
 
@@ -38,6 +39,7 @@ export function TvVodControls({ title, subtitle, pos, duration, paused, tracks, 
   const [open, setOpen] = useState(false);
   const [peek, setPeek] = useState(true);
   const [drawer, setDrawer] = useState<"subs" | "audio" | null>(null);
+  const [audioMode, setAudioMode] = useAudioMode();
   const playBtnRef = useRef<HTMLButtonElement>(null);
   const subsBtnRef = useRef<HTMLButtonElement>(null);
   const audioBtnRef = useRef<HTMLButtonElement>(null);
@@ -206,29 +208,56 @@ export function TvVodControls({ title, subtitle, pos, duration, paused, tracks, 
       ) : null}
 
       {open && drawer === "audio" ? (
-        <div className="mb-1 rounded-2xl bg-black/90 p-3 ring-1 ring-cream/15 backdrop-blur-md">
-          <p className="mb-2 px-1 text-xs font-semibold tracking-wider text-cream/60 uppercase">Audio</p>
-          <div className="flex max-h-40 flex-wrap gap-2 overflow-y-auto p-1" data-tv-row>
-            {tracks.audioTracks.map((track, i) => {
-              const active = tracks.audio === i;
-              return (
-                <button
-                  key={`${i}-${track.lang}-${track.codec}`}
-                  ref={i === 0 ? drawerFirstRef : undefined}
-                  type="button"
-                  className={cn(pill, active && "bg-accent text-room")}
-                  onClick={() => {
-                    tracks.setAudio(i);
-                    setDrawer(null);
-                    window.setTimeout(() => audioBtnRef.current?.focus(), 0);
-                  }}
-                >
-                  {active ? "● " : ""}
-                  {audioLabel(track, i)}
-                </button>
-              );
-            })}
+        <div className="mb-1 space-y-3 rounded-2xl bg-black/90 p-3 ring-1 ring-cream/15 backdrop-blur-md">
+          <div>
+            <p className="mb-2 px-1 text-xs font-semibold tracking-wider text-cream/60 uppercase">Sound Output (this TV)</p>
+            <div className="flex flex-wrap gap-2 p-1" data-tv-row>
+              {AUDIO_MODES.map((item, i) => {
+                const active = audioMode === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    ref={i === 0 ? drawerFirstRef : undefined}
+                    type="button"
+                    className={cn(pill, active && "bg-accent text-room")}
+                    onClick={() => {
+                      setAudioMode(item.id);
+                      setDrawer(null);
+                      window.setTimeout(() => audioBtnRef.current?.focus(), 0);
+                    }}
+                  >
+                    {active ? "● " : ""}
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
+          {tracks.audioTracks.length > 1 ? (
+            <div>
+              <p className="mb-2 px-1 text-xs font-semibold tracking-wider text-cream/60 uppercase">Audio Track</p>
+              <div className="flex max-h-40 flex-wrap gap-2 overflow-y-auto p-1" data-tv-row>
+                {tracks.audioTracks.map((track, i) => {
+                  const active = tracks.audio === i;
+                  return (
+                    <button
+                      key={`${i}-${track.lang}-${track.codec}`}
+                      type="button"
+                      className={cn(pill, active && "bg-accent text-room")}
+                      onClick={() => {
+                        tracks.setAudio(i);
+                        setDrawer(null);
+                        window.setTimeout(() => audioBtnRef.current?.focus(), 0);
+                      }}
+                    >
+                      {active ? "● " : ""}
+                      {audioLabel(track, i)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -294,16 +323,15 @@ export function TvVodControls({ title, subtitle, pos, duration, paused, tracks, 
             >
               {subButtonLabel}
             </button>
-            {tracks.audioTracks.length > 1 ? (
-              <button
-                ref={audioBtnRef}
-                type="button"
-                className={pill}
-                onClick={() => setDrawer((current) => (current === "audio" ? null : "audio"))}
-              >
-                Audio: {audioLabel(tracks.audioTracks[tracks.audio]!, tracks.audio)}
-              </button>
-            ) : null}
+            <button
+              ref={audioBtnRef}
+              type="button"
+              className={cn(pill, audioMode !== "stereo" && "bg-accent/90 text-room")}
+              onClick={() => setDrawer((current) => (current === "audio" ? null : "audio"))}
+            >
+              Audio: {audioModeLabel(audioMode)}
+              {tracks.audioTracks.length > 1 && tracks.audioTracks[tracks.audio] ? ` · ${audioLabel(tracks.audioTracks[tracks.audio]!, tracks.audio)}` : ""}
+            </button>
             <button type="button" className={pill} onClick={onClose}>
               ✕ Back
             </button>

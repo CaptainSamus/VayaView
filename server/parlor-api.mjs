@@ -125,6 +125,107 @@ export function createParlorHandler(options = {}) {
       if (thumbRunning < 1) run();
       else thumbQueue.push(run);
     });
+  function writeJsonAtomic(file, value) {
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(value));
+    fs.renameSync(tmp, file);
+  }
+
+  // TMDB artwork (posters & backdrops) cached on disk in Data/art-cache/<size>/<file>
+  // and served same-origin via /api/art/<size>/<file>. Eliminates CORS cache mismatches,
+  // external CDN bursts/drops on Fire TV & PC, and re-downloads across devices.
+  const artDir = path.join(dataDir, "art-cache");
+  const ART_SIZES = new Set(["w185", "w342", "w500", "w780", "w1280"]);
+  const ART_MIME = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp" };
+  const artFetchJobs = new Map();
+  let artFetching = 0;
+  const artFetchQueue = [];
+  const downloadArt = (size, name, dest) =>
+    new Promise((resolve) => {
+      const run = async () => {
+        artFetching++;
+        let result = 502;
+        try {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              const response = await fetch(`https://image.tmdb.org/t/p/${size}/${name}`, {
+                signal: AbortSignal.timeout(15_000),
+              });
+              if (response.status === 404) {
+                result = 404;
+                break;
+              }
+              if (response.ok) {
+                const ct = response.headers.get("content-type") ?? "";
+                const buf = Buffer.from(await response.arrayBuffer());
+                if (buf.length > 0 && (!ct || ct.startsWith("image/"))) {
+                  fs.mkdirSync(path.dirname(dest), { recursive: true });
+                  const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+                  fs.writeFileSync(tmp, buf);
+                  try {
+                    fs.renameSync(tmp, dest);
+                  } catch {
+                    fs.rmSync(tmp, { force: true });
+                  }
+                  result = 200;
+                  break;
+                }
+              } else if (response.status !== 429 && response.status < 500) {
+                result = response.status;
+                break;
+              }
+            } catch {
+              // transient network/timeout error — retry
+            }
+            if (attempt < 2) await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+          }
+        } finally {
+          artFetching--;
+          artFetchQueue.shift()?.();
+        }
+        resolve(result);
+      };
+      if (artFetching < 10) void run();
+      else artFetchQueue.push(() => void run());
+    });
+
+  async function sendArt(req, res, size, name) {
+    if (!ART_SIZES.has(size) || !/^[A-Za-z0-9._-]+\.(jpg|jpeg|png|webp)$/i.test(name)) {
+      res.statusCode = 400;
+      return res.end();
+    }
+    const dest = path.join(artDir, size, name);
+    let ready = false;
+    try {
+      ready = fs.statSync(dest).size > 0;
+    } catch {
+      ready = false;
+    }
+    if (!ready) {
+      const key = `${size}/${name}`;
+      if (!artFetchJobs.has(key)) {
+        artFetchJobs.set(key, downloadArt(size, name, dest).finally(() => artFetchJobs.delete(key)));
+      }
+      const status = await artFetchJobs.get(key);
+      try {
+        ready = status === 200 && fs.statSync(dest).size > 0;
+      } catch {
+        ready = false;
+      }
+      if (!ready) {
+        res.statusCode = status === 404 ? 404 : 502;
+        res.setHeader("Cache-Control", "no-store");
+        return res.end();
+      }
+    }
+    const ext = path.extname(name).toLowerCase();
+    res.setHeader("Content-Type", ART_MIME[ext] ?? "image/jpeg");
+    res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    if (req.method === "HEAD") return res.end();
+    pipeline(fs.createReadStream(dest), res, () => {});
+  }
+
   async function sendThumb(res, id, entry) {
     const file = path.join(thumbDir, `${crypto.createHash("sha1").update(id).digest("hex").slice(0, 16)}.jpg`);
     if (!fs.existsSync(file)) {
@@ -574,25 +675,72 @@ export function createParlorHandler(options = {}) {
     stream.pipe(res);
   }
 
+  const AUDIO_COPY_EXT = new Set([".mp4", ".m4v", ".mov", ".mkv"]);
+
   /**
-   * Audio encoding flags. For surround tracks (5.1 / 7.1), use an explicit stereo matrix that keeps
-   * LFE, boosts center dialogue and blends surrounds, plus a transparent peak limiter so it never clips.
+   * Plan audio decoding and encoding for one stream session.
+   *
+   * Modes (from ?am=):
+   *   - "stereo" (default):
+   *       - Copies stereo/mono AAC untouched when in MP4/MKV/MOV (zero generational loss).
+   *       - Downmixes 5.1/7.1 using Chromium's balanced channel ratios (FL:1.0, FC:0.707, LFE:0.707,
+   *         Surr:0.707) scaled to 0.85/0.80 for headroom so loud LFE hits don't pump the music, with a
+   *         transparent auto-soft-clip safety ceiling (asc=1, 150ms release) and 256k AAC (no 192k
+   *         high-frequency rolloff).
+   *   - "5.1":
+   *       - Preserves discrete 5.1 AAC (bit-exact -c:a copy when source is already 6ch AAC; else 384k
+   *         5.1 AAC) for devices/AVRs that accept multichannel AAC.
+   *   - "ddp":
+   *       - Preserves discrete Dolby Digital Plus / Dolby Digital 5.1 (-c:a copy for E-AC-3/AC-3 5.1,
+   *         else 448k E-AC-3 5.1 with delay_moov) for Fire TVs connected to 5.1 AVRs or soundbars.
+   *
+   * Whenever decoding AC-3 or E-AC-3, `-drc_scale 0` is placed before `-i` so FFmpeg does not apply
+   * Dolby Dynamic Range Compression (which otherwise crushes dynamic range and bass by up to ~10 dB).
    */
-  function audioArgs(entry, audioIndex) {
-    const ch = entry.audio?.[audioIndex]?.ch ?? 0;
-    const base = ["-c:a", "aac", "-ac", "2", "-b:a", "192k"];
+  function planAudio(entry, audioIndex, rawMode) {
+    const mode = rawMode === "5.1" || rawMode === "ddp" ? rawMode : "stereo";
+    const track = entry.audio?.[audioIndex];
+    const ch = track?.ch ?? 0;
+    const codec = String(track?.codec ?? "").toLowerCase();
+    const canCopy = AUDIO_COPY_EXT.has(entry.ext);
+    const drc = (copy) => (!copy && (codec === "ac3" || codec === "eac3") ? ["-drc_scale", "0"] : []);
+
+    if (mode === "ddp" && ch >= 6) {
+      if ((codec === "eac3" || codec === "ac3") && canCopy) {
+        return { pre: [], args: ["-c:a", "copy"], delayMoov: true };
+      }
+      return { pre: drc(false), args: ["-c:a", "eac3", "-ac", "6", "-b:a", "448k"], delayMoov: true };
+    }
+    if (mode === "5.1" && ch >= 6) {
+      if (codec === "aac" && ch === 6 && canCopy) {
+        return { pre: [], args: ["-c:a", "copy"], delayMoov: false };
+      }
+      return { pre: drc(false), args: ["-c:a", "aac", "-ac", "6", "-b:a", "384k"], delayMoov: false };
+    }
+    if (ch > 0 && ch <= 2 && codec === "aac" && canCopy) {
+      return { pre: [], args: ["-c:a", "copy"], delayMoov: false };
+    }
+    const base = ["-c:a", "aac", "-ac", "2", "-b:a", "256k"];
     if (ch >= 8) {
-      return ["-af", "pan=stereo|FL=0.85*c0+0.75*c2+1.0*c3+0.5*c4+0.5*c6|FR=0.85*c1+0.75*c2+1.0*c3+0.5*c5+0.5*c7,alimiter=limit=0.95:level=false", ...base];
+      return {
+        pre: drc(false),
+        args: ["-af", "pan=stereo|FL=0.80*c0+0.566*c2+0.566*c3+0.45*c4+0.45*c6|FR=0.80*c1+0.566*c2+0.566*c3+0.45*c5+0.45*c7,alimiter=limit=0.98:attack=5:release=150:asc=1:asc_level=0.8:level=false", ...base],
+        delayMoov: false,
+      };
     }
     if (ch >= 6) {
-      return ["-af", "pan=stereo|FL=0.85*c0+0.75*c2+1.0*c3+0.6*c4|FR=0.85*c1+0.75*c2+1.0*c3+0.6*c5,alimiter=limit=0.95:level=false", ...base];
+      return {
+        pre: drc(false),
+        args: ["-af", "pan=stereo|FL=0.85*c0+0.60*c2+0.60*c3+0.60*c4|FR=0.85*c1+0.60*c2+0.60*c3+0.60*c5,alimiter=limit=0.98:attack=5:release=150:asc=1:asc_level=0.8:level=false", ...base],
+        delayMoov: false,
+      };
     }
-    return base;
+    return { pre: drc(false), args: base, delayMoov: false };
   }
 
   /**
    * One session for the one screen that is watching. Never a standing encode.
-   * v=copy keeps the picture untouched and only converts the sound. v=enc
+   * v=copy keeps the picture untouched and handles the sound. v=enc
    * re-encodes, which is the only way to burn in picture-based subtitles.
    */
   async function sendSession(res, entry, query) {
@@ -600,6 +748,7 @@ export function createParlorHandler(options = {}) {
     const audio = Math.max(0, parseInt(query.get("a") ?? "0", 10) || 0);
     const burn = query.get("burn") == null ? null : Math.max(0, parseInt(query.get("burn"), 10) || 0);
     const copy = query.get("v") === "copy" && burn == null;
+    const plan = planAudio(entry, audio, query.get("am"));
     // A copied picture can only begin on a keyframe, so the sound must begin there too, not at the
     // exact second asked for. -noaccurate_seek does that. ffmpeg also seeks 3/23s early on files
     // with B-frames, so aim that far past the keyframe or it lands on the one before.
@@ -608,8 +757,8 @@ export function createParlorHandler(options = {}) {
     const hdr = copy || burn != null ? false : await isHdr(entry);
     const gpuScale = !copy && burn == null && !hdr && (await canScaleCuda(dec));
     const args = copy
-      ? ["-v", "error", "-noaccurate_seek", "-ss", (t + 0.14).toFixed(3), "-i", entry.file]
-      : ["-v", "error", "-threads", gpuScale ? "2" : "4", "-filter_threads", "2", "-filter_complex_threads", "2", ...dec, ...(gpuScale ? ["-hwaccel_output_format", "cuda"] : []), "-ss", t.toFixed(3), "-readrate", "1.5", "-i", entry.file];
+      ? ["-v", "error", "-noaccurate_seek", "-ss", (t + 0.14).toFixed(3), ...plan.pre, "-i", entry.file]
+      : ["-v", "error", "-threads", gpuScale ? "2" : "4", "-filter_threads", "2", "-filter_complex_threads", "2", ...dec, ...(gpuScale ? ["-hwaccel_output_format", "cuda"] : []), "-ss", t.toFixed(3), "-readrate", "1.5", ...plan.pre, "-i", entry.file];
     if (burn != null) args.push("-filter_complex", burnFilter(entry, burn), "-map", "[v]");
     else args.push("-map", "0:v:0");
     args.push("-map", `0:a:${audio}?`, "-sn");
@@ -623,7 +772,9 @@ export function createParlorHandler(options = {}) {
     }
     // Half-second pieces: the player can start on the first one instead of waiting for a whole
     // keyframe interval, which is many seconds on some Blu-ray rips.
-    args.push(...audioArgs(entry, audio), "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "500000", "pipe:1");
+    // AC-3 / E-AC-3 require delay_moov + make_zero so the moov box carries codec headers with non-negative PTS.
+    const movflags = plan.delayMoov ? "frag_keyframe+delay_moov+default_base_moof" : "frag_keyframe+empty_moov+default_base_moof";
+    args.push(...plan.args, ...(plan.delayMoov ? ["-avoid_negative_ts", "make_zero"] : []), "-f", "mp4", "-movflags", movflags, "-frag_duration", "500000", "pipe:1");
     res.statusCode = 200;
     res.setHeader("Content-Type", "video/mp4");
     if (usesNvenc(encode)) nvencRoom();
@@ -1022,12 +1173,12 @@ export function createParlorHandler(options = {}) {
           tmdb.error = error.message;
           if (/token/.test(error.message)) throw error;
         }
-        if (++tmdb.done % 25 === 0) fs.writeFileSync(metaFile, JSON.stringify(meta));
+        if (++tmdb.done % 25 === 0) writeJsonAtomic(metaFile, meta);
       });
     } catch {
       // A refused token stops the run; the error is shown in the app.
     }
-    fs.writeFileSync(metaFile, JSON.stringify(meta));
+    writeJsonAtomic(metaFile, meta);
     tmdb.running = false;
   }
 
@@ -1089,7 +1240,7 @@ export function createParlorHandler(options = {}) {
     } catch (error) {
       catalogState.error = error.message;
     }
-    fs.writeFileSync(catalogFile, JSON.stringify(catalog));
+    writeJsonAtomic(catalogFile, catalog);
     catalogState.building = false;
   }
 
@@ -1312,6 +1463,7 @@ export function createParlorHandler(options = {}) {
     const audio = Math.max(0, parseInt(query.get("a") ?? "0", 10) || 0);
     const burn = query.get("burn") == null ? null : Math.max(0, parseInt(query.get("burn"), 10) || 0);
     const copy = query.get("v") === "copy" && burn == null;
+    const plan = planAudio(entry, audio, query.get("am"));
     const dir = path.join(hlsRoot, `${sid}-${Date.now()}`);
     fs.mkdirSync(dir, { recursive: true });
     const encode = copy ? null : await encoder("hls");
@@ -1321,7 +1473,7 @@ export function createParlorHandler(options = {}) {
     // Read as fast as it is watched, after a 40 s head start, so a whole film is never copied to disk at once.
     // Not faster: the playlist only keeps the last three minutes, and a stream that ran further and further
     // ahead would delete the piece the phone is still playing.
-    args.push("-threads", "4", "-filter_threads", "2", "-filter_complex_threads", "2", "-readrate", "1", "-i", entry.file);
+    args.push("-threads", "4", "-filter_threads", "2", "-filter_complex_threads", "2", "-readrate", "1", ...plan.pre, "-i", entry.file);
     if (burn != null) args.push("-filter_complex", burnFilter(entry, burn), "-map", "[v]");
     else args.push("-map", "0:v:0");
     args.push("-map", `0:a:${audio}?`, "-sn");
@@ -1331,7 +1483,7 @@ export function createParlorHandler(options = {}) {
       args.push(...encode, "-g", "96");
     }
     args.push(
-      ...audioArgs(entry, audio),
+      ...plan.args,
       // A sliding window of 90 two-second pieces (three minutes); older pieces are deleted, so the folder stays small.
       "-f", "hls", "-hls_time", "2", "-hls_list_size", "90", "-hls_flags", "delete_segments+independent_segments",
       "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
@@ -1920,6 +2072,10 @@ export function createParlorHandler(options = {}) {
       if (bad.length > 0) return sendJson(res, 400, { error: `Not a folder: ${bad.join(", ")}` });
       setFolders(wanted);
       return sendJson(res, 200, { folders: wanted });
+    }
+
+    if (part[1] === "api" && part[2] === "art" && part[3] && part[4]) {
+      return sendArt(req, res, part[3], part[4]);
     }
 
     if (part[1] === "api" && part[2] === "thumb" && part[3]) {
